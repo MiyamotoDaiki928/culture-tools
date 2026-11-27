@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
 import io
 import json
 import re
@@ -99,6 +100,23 @@ def raw_files(folder: Path) -> list[Path]:
         return sorted((f for f in folder.iterdir() if f.is_file() and RAW_RE.match(f.name)), key=lambda f: f.stat().st_mtime)
     except OSError:
         return []
+
+
+def composites(folder: Path, probe: int) -> list[Path]:
+    """フォルダにある合成画像（YYMMDD_番号.jpg）"""
+    done = re.compile(rf"^\d{{6}}_{probe}\.jpe?g$", re.IGNORECASE)
+    try:
+        return [f for f in folder.iterdir() if f.is_file() and done.match(f.name)]
+    except OSError:
+        return []
+
+
+def trash_shots(folder: Path, probe: int) -> tuple[int, list[str]]:
+    """撮り直しのため、フォルダの元画像（同時に保存された RAW なども）と合成画像をごみ箱へ移す。追加の写真は残す"""
+    outs = composites(folder, probe)
+    r = cs.Result(str(folder), "ok", output=str(outs[0]) if outs else None,
+                  raw_files=[str(f) for f in raw_files(folder)])
+    return cs.trash_for_retake(r)
 
 
 def extra_files(folder: Path) -> list[Path]:
@@ -300,6 +318,41 @@ class Session:
             return ""
 
     @classmethod
+    def retake(cls, i: int) -> str:
+        """撮り終えた MEA-Probe を撮り直す：その写真をごみ箱へ移し、いまの MEA-Probe の次に撮る順番を入れる"""
+        with cls.lock:
+            if not cls.active:
+                return "撮影モード中ではありません"
+            if not (isinstance(i, int) and 0 <= i < cls.idx) or cls.queue[i].get("redone"):
+                return "撮り終えた MEA-Probe だけを撮り直せます"
+            cls._take_new()
+            t = cls.queue[i]
+            moved, errors = trash_shots(Path(t["path"]), t["probe"])
+            if errors:
+                return f"{moved} 個をごみ箱へ移しましたが、{len(errors)} 個は移せませんでした: {' / '.join(errors)}"
+            t["redone"] = True
+            # いまの MEA-Probe の次に入れる（これより前の順番は変わらないので、移した写真の記録とずれない）
+            cls.queue.insert(cls.idx + 1, {k: v for k, v in t.items() if k != "redone"})
+            cls.note(f"MEA-Probe {t['probe']} の写真 {moved} 個をごみ箱へ移しました。いまの MEA-Probe の次に撮り直します")
+            return ""
+
+    @classmethod
+    def extend(cls, targets: list[dict]) -> list[str]:
+        """撮影モード中に追加した MEA-Probe を、撮る順番の最後に加える。加えたものの key を返す"""
+        added = []
+        with cls.lock:
+            if not cls.active:
+                return added
+            for t in targets:
+                if any(q["key"] == t["key"] and not q.get("redone") for q in cls.queue):
+                    continue
+                cls.queue.append(dict(t))
+                added.append(t["key"])
+            if added:
+                cls.note("撮る順番に追加しました：" + "、".join(f"MEA-Probe {t['probe']}" for t in targets if t["key"] in added))
+        return added
+
+    @classmethod
     def status(cls) -> dict:
         with cls.lock:
             q = []
@@ -311,6 +364,7 @@ class Session:
             extras = [f.name for f in extra_files(cur)] if cur else []
             can_undo = bool(cls.history) and cls.history[-1]["target"] == cls.idx
             return {"active": cls.active, "finished": cls.finished, "ended": cls.ended, "idx": cls.idx,
+                    "draining": not cls.active and time.time() < cls.drain_until,
                     "queue": q, "shots": shots, "extras": extras, "undo": can_undo, "notes": cls.notes,
                     "need": cls.queue[cls.idx]["need"] if cls.queue else cs.N_IMAGES,
                     "inbox": str(cls.inbox) if cls.inbox else ""}
@@ -371,31 +425,70 @@ CSS = """
 .glow{box-shadow:0 0 0 3px rgba(245,158,11,.35)}
 ol.q{margin:4px 0 0;padding-left:22px;line-height:2} ol.q li.cur{color:var(--accent);font-weight:600} ol.q li.done{color:var(--quiet)}
 #notes{color:var(--quiet);font-size:12px;margin-top:8px;white-space:pre-line}
+.mini{background:transparent;color:var(--quiet);border:1px solid rgba(255,255,255,.15);border-radius:6px;padding:1px 10px;
+  font:inherit;font-size:12px;cursor:pointer;margin-left:10px;font-weight:400}
+.mini:hover{color:var(--ink);border-color:rgba(255,255,255,.3)}
+#going{color:var(--good)}
 """
 
 JS = r"""
 const T = document.body.dataset.token, $ = id => document.getElementById(id);
 const post = (p, b) => fetch(p, {method: 'POST', headers: {'X-Token': T, 'Content-Type': 'application/json'}, body: JSON.stringify(b || {})}).then(r => r.json());
 const order = [];
-document.querySelectorAll('.pick').forEach(el => el.onclick = () => {
-  const k = el.dataset.key, i = order.indexOf(k);
-  if (i >= 0) order.splice(i, 1); else order.push(k);
+function showOrder() {
   document.querySelectorAll('.pick').forEach(e => {
     const j = order.indexOf(e.dataset.key);
     e.classList.toggle('on', j >= 0); e.querySelector('.ord').textContent = j >= 0 ? j + 1 : '';
   });
   if ($('start')) { $('start').disabled = !order.length || $('start').dataset.noinbox === '1';
-    $('start').textContent = order.length ? `撮影を始める（${order.length} 個）` : '撮る MEA-Probe を順に選んでください'; }
+    if ($('start').dataset.noinbox !== '1')
+      $('start').textContent = order.length ? `撮影を始める（${order.length} 個）` : '撮る MEA-Probe を順に選んでください'; }
+}
+document.querySelectorAll('.pick').forEach(el => el.onclick = ev => {
+  if (ev.target.closest('.mini')) return;
+  const k = el.dataset.key, i = order.indexOf(k);
+  if (i >= 0) order.splice(i, 1); else order.push(k);
+  showOrder();
+});
+// 「フォルダ作成」から来たときは、作った DIV フォルダの MEA-Probe を、その順に選んだ状態にする
+for (const k of (new URLSearchParams(location.search).get('pick') || '').split('\n'))
+  if (k && document.querySelector(`.pick[data-key="${CSS.escape(k)}"]`) && !order.includes(k)) order.push(k);
+showOrder();
+// 撮影モードの前：既に撮った MEA-Probe を撮り直す（写真をごみ箱へ移してから撮る）
+document.querySelectorAll('.pick .mini').forEach(b => b.onclick = async ev => {
+  ev.stopPropagation();
+  const el = b.closest('.pick');
+  if (!confirm(`MEA-Probe ${el.dataset.probe}（DIV${el.dataset.div}）の${b.dataset.what}をごみ箱へ移して、撮り直せるようにします。よろしいですか？`)) return;
+  b.disabled = true;
+  const r = await post('/capture/retake_folder', {key: el.dataset.key});
+  if (r.error) { alert(r.error); b.disabled = false; return; }
+  const keep = new URLSearchParams(location.search); keep.set('pick', order.includes(el.dataset.key) ? order.join('\n') : [...order, el.dataset.key].join('\n'));
+  location.search = keep.toString();
 });
 if ($('inbox')) $('inbox').onclick = async () => {
   $('inbox').disabled = true; $('inbox').textContent = 'フォルダを選んでいます…';
   const r = await post('/capture/inbox'); if (r.error) alert(r.error); location.reload();
 };
-if ($('start')) $('start').onclick = async () => { const r = await post('/capture/start', {keys: order}); if (r.error) alert(r.error); location.reload(); };
+if ($('start')) $('start').onclick = async () => {
+  // 既に決まった枚数を撮り終えた MEA-Probe を選んだときは、新しい写真が追加の写真になることを先に伝える
+  const full = order.map(k => document.querySelector(`.pick[data-key="${CSS.escape(k)}"]`))
+                    .filter(e => e && +e.dataset.n >= +e.dataset.need);
+  if (full.length && !confirm(full.map(e => `MEA-Probe ${e.dataset.probe} には既に ${e.dataset.n} 枚の写真があります。`).join('\n')
+      + '\n\nこのまま始めると、新しく撮った写真は追加の写真になり、合成には使われません。撮り直すときは、先に一覧の「撮り直す」を押してください。\n\nこのまま始めますか？')) return;
+  const r = await post('/capture/start', {keys: order}); if (r.error) alert(r.error);
+  location.href = '/capture?t=' + T;
+};
 let seen = '';
 async function poll() {
   let s; try { s = await (await fetch('/capture/status?t=' + T)).json(); } catch (e) { return; }
-  if (!s.active) { location.reload(); return; }
+  if (!s.active) {
+    // 最後の MEA-Probe まで撮り終えたら「合成」へ進む（終える直前に届いた写真を移しきるのを待ってから）
+    if (s.finished) {
+      if (s.draining) { $('next').disabled = true; $('next').textContent = '最後の写真を移しています…'; setTimeout(poll, 700); return; }
+      location.href = '/stitch?t=' + T; return;
+    }
+    location.reload(); return;
+  }
   const cur = s.queue[s.idx], n = cur.count, need = s.need;
   $('cur').textContent = `${cur.label}（DIV${cur.div}・${+cur.seed.slice(5, 7)}/${+cur.seed.slice(8, 10)} 播種）`;
   $('cnt').textContent = `${n} / ${need} 枚` + (s.extras.length ? `　＋ 追加 ${s.extras.length} 枚` : '');
@@ -414,7 +507,11 @@ async function poll() {
   $('undo').disabled = !s.undo;
   // 最後の MEA-Probe を撮り終えたら「撮影を完了する」だけにする（中断は、撮り終える前にやめるときのもの）
   $('end').style.display = (s.idx + 1 >= s.queue.length && n === need) ? 'none' : '';
-  $('q').innerHTML = s.queue.map((x, i) => `<li class="${i === s.idx ? 'cur' : i < s.idx ? 'done' : ''}">${x.label}（DIV${x.div}・${+x.seed.slice(5, 7)}/${+x.seed.slice(8, 10)} 播種）　${x.count} / ${x.need} 枚</li>`).join('');
+  // 撮り終えた MEA-Probe には「撮り直す」を付ける（押すと、いまの MEA-Probe の次に撮り直す）
+  const qh = s.queue.map((x, i) => `<li class="${i === s.idx ? 'cur' : i < s.idx ? 'done' : ''}">${x.label}（DIV${x.div}・${+x.seed.slice(5, 7)}/${+x.seed.slice(8, 10)} 播種）　`
+    + (x.redone ? '撮り直しへ' : `${x.count} / ${x.need} 枚`)
+    + (i < s.idx && !x.redone ? `<button class="mini" data-redo="${i}">撮り直す</button>` : '') + '</li>').join('');
+  if ($('q').dataset.h !== qh) { $('q').innerHTML = qh; $('q').dataset.h = qh; }
   $('notes').textContent = s.notes.join('\n');
   setTimeout(poll, 1000);
 }
@@ -425,6 +522,14 @@ if ($('next')) {
     await post('/capture/next'); poll();
   };
   $('undo').onclick = async () => { const r = await post('/capture/undo'); if (r.error) alert(r.error); seen = ''; };
+  $('q').onclick = async ev => {
+    const b = ev.target.closest('[data-redo]'); if (!b) return;
+    const li = b.closest('li'), name = li.textContent.split('（')[0];
+    if (!confirm(`${name} の写真をごみ箱へ移して撮り直します。いまの MEA-Probe の次に撮る順番に入ります。よろしいですか？`)) return;
+    b.disabled = true;
+    const r = await post('/capture/retake', {i: +b.dataset.redo}); if (r.error) alert(r.error);
+    $('q').dataset.h = '';
+  };
   $('end').onclick = async () => { if (confirm('撮影モードを途中で中断しますか？ ここまでに移した写真はそのまま残ります。これ以降に届いた写真は、取り込み元フォルダに残ります。')) { await post('/capture/end'); location.reload(); } };
   poll();
 }
@@ -448,6 +553,15 @@ def shot_label(n: int, need: int, done: bool = False) -> str:
     color = "var(--good)" if n == need else "var(--accent)"
     word = "撮影済み" if n == need else "撮影途中"
     return f'<span style="margin-left:auto;color:{color}">{word}　{n} / {need} 枚</span>'
+
+
+def retake_button(t: dict) -> str:
+    """撮影モードの前に、既に撮った（または合成した）MEA-Probe を撮り直すためのボタン"""
+    n, out = raw_count(Path(t["path"])), stitched(t)
+    if not (n or out):
+        return ""
+    what = "元画像と合成画像" if n and out else "合成画像" if out else "写真"
+    return f'<button class="mini" data-what="{what}" title="{what}をごみ箱へ移して、撮り直せるようにする">撮り直す</button>'
 
 
 def render_page(root: Path, scan: list[dict], token: str, brand: str, favicon: str) -> str:
@@ -476,9 +590,10 @@ def render_page(root: Path, scan: list[dict], token: str, brand: str, favicon: s
                   f'<span style="color:var(--bad)">見つかりません：</span><span class="path">{inbox}</span>')
     targets = today_targets(root, scan)
     picks = "".join(
-        f'<div class="pick" data-key="{t["key"]}"><span class="ord"></span><b>MEA-Probe {t["probe"]}</b>'
+        f'<div class="pick" data-key="{html.escape(t["key"])}" data-probe="{t["probe"]}" data-div="{t["div"]}"'
+        f' data-n="{raw_count(Path(t["path"]))}" data-need="{t["need"]}"><span class="ord"></span><b>MEA-Probe {t["probe"]}</b>'
         f'<span class="q">{t["type"]}電極　DIV{t["div"]}　{dt.date.fromisoformat(t["seed"]):%m/%d} 播種</span>'
-        f'{shot_label(raw_count(Path(t["path"])), t["need"], stitched(t))}</div>' for t in targets)
+        f'{shot_label(raw_count(Path(t["path"])), t["need"], stitched(t))}{retake_button(t)}</div>' for t in targets)
     if not targets:
         picks = (f'<p class="hint">今日の DIV フォルダがまだありません。先に <a href="/folders?t={token}" '
                  'style="color:var(--accent)">「フォルダ作成」</a> で作ってください。</p>')
@@ -514,3 +629,24 @@ def start(root: Path, scan: list[dict], keys: list[str]) -> str:
     if not queue:
         return "撮る MEA-Probe を選んでください"
     return Session.start(inbox, queue)
+
+
+def plan(root: Path, scan: list[dict], keys: list[str]) -> list[str]:
+    """フォルダ作成のあとに「撮影」で選んだ状態にする撮る順：今日撮る予定でまだ撮っていない MEA-Probe に、今回作った MEA-Probe を加える"""
+    today = today_targets(root, scan)
+    by_key = {t["key"]: t for t in today}
+    rest = [t["key"] for t in today
+            if t["key"] not in keys and raw_count(Path(t["path"])) < t["need"] and not stitched(t)]
+    return rest + [k for k in dict.fromkeys(keys) if k in by_key]
+
+
+def retake_folder(root: Path, scan: list[dict], key: str) -> str:
+    """撮影モードの前に、今日の DIV フォルダの写真と合成画像をごみ箱へ移し、撮り直せるようにする"""
+    if Session.active:
+        return "撮影モード中は、撮る順番の一覧の「撮り直す」を使ってください"
+    t = {x["key"]: x for x in today_targets(root, scan)}.get(key)
+    if not t:
+        return "今日の DIV フォルダが見つかりません"
+    moved, errors = trash_shots(Path(t["path"]), t["probe"])
+    print(f"  撮り直しのため {moved} 個をごみ箱へ移動: {t['path']}")
+    return f"{moved} 個は移しましたが、{len(errors)} 個は移せませんでした: {' / '.join(errors)}" if errors else ""

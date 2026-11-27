@@ -348,6 +348,25 @@ def process(info: FolderInfo, force: bool) -> Result:
     return res
 
 
+def shot_time(r: Result) -> float:
+    """そのフォルダの写真を撮った時刻（いちばん早い 1 枚）。EXIF の撮影日時を使い、なければファイルの更新時刻を使う"""
+    times = []
+    for f in r.raw_files:
+        p = Path(f)
+        try:
+            t = exif_datetime(p)
+            times.append(t.timestamp() if t else p.stat().st_mtime)
+        except (OSError, ValueError, OverflowError):
+            continue
+    return min(times) if times else float("inf")
+
+
+def sort_results(results: list[Result]) -> None:
+    """確認画面の並び：合成したフォルダ（正常・要確認・失敗）を撮影した順に並べ、対象外などはその後ろにまとめる"""
+    group = {"error": 0, "warn": 0, "ok": 0}
+    results.sort(key=lambda r: (group.get(r.status, ORDER.index(r.status)), shot_time(r)))
+
+
 LABELS = {"ok": "正常", "warn": "要確認", "error": "失敗", "skip": "対象外", "retake": "撮り直し", "deleted": "削除済み"}
 ORDER = ["error", "warn", "ok", "skip", "retake", "deleted"]
 
@@ -416,6 +435,9 @@ del.addEventListener('click', async () => {
       const rb = sec.querySelector('button.redo'); if (rb && !r.errors.length) rb.remove();
     }
     msg.textContent = '完了しました。';
+    refresh();
+    if (window.afterDelete) window.afterDelete(res);      // culture-tools の画面では、続けて「見比べ」へ進む
+    return;
   } catch(e) { msg.textContent = 'エラー: ' + e.message; }
   refresh();
 });
@@ -688,7 +710,7 @@ def cmd_stitch(args) -> None:
         r = process(info, args.force)
         print(f"  [{r.status}] " + " / ".join(r.messages))
         results.append(r)
-    results.sort(key=lambda r: ORDER.index(r.status))
+    sort_results(results)
     done = sum(r.status in ("ok", "warn") for r in results)
     if done == 0:
         # 前回の記録（元画像を削除.bat の対象）は残したまま終える

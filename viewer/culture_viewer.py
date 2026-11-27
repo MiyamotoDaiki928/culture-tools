@@ -90,6 +90,15 @@ def scan(root: Path) -> tuple[list[dict], list[str]]:
     return entries, warns
 
 
+def sample_of(folder: Path) -> str | None:
+    """DIV フォルダ（または播種フォルダ）から、見比べのサンプルの見出し（例：261104_5）"""
+    for p in (folder, *folder.parents):
+        m = SEED_RE.match(p.name)
+        if m:
+            return f"{m.group(1)}_{int(m.group(2))}"
+    return None
+
+
 def group(entries: list[dict]) -> list[dict]:
     samples: dict[str, dict] = {}
     for i, e in enumerate(entries):
@@ -728,8 +737,11 @@ function setMode(m, side) {
 }
 
 function init() {
-  // 最初は、いちばん新しい撮影日の画像と、同じサンプルの 1 つ前の日を並べる。古いほうを左（A）、新しいほうを右（B）にする
-  const a = E.reduce((b, e, i) => (e.date > E[b].date ? i : b), 0);
+  // 最初は、いちばん新しい撮影日の画像と、同じサンプルの 1 つ前の日を並べる。古いほうを左（A）、新しいほうを右（B）にする。
+  // 「合成」で元画像を削除して来たときは、そのサンプルのいちばん新しい画像から始める
+  const fs = D.focus != null && sidx[D.focus] != null ? S[sidx[D.focus]].ids : null;
+  const pool = fs && fs.length ? fs : E.map((e, i) => i);
+  const a = pool.reduce((b, i) => (E[i].date > E[b].date ? i : b), pool[0]);
   const ids = S[sidx[E[a].sample]].ids, k = ids.indexOf(a);
   let b = ids[k - 1] ?? ids[k + 1];
   if (b == null) b = E.findIndex((e, i) => i !== a && e.date === E[a].date);
@@ -789,9 +801,9 @@ init();
 
 
 def render_page(entries: list[dict], samples: list[dict], warns: list[str], token: str,
-                brand: str | None = None) -> str:
+                brand: str | None = None, focus: str | None = None) -> str:
     pub = [{k: e[k] for k in ("sample", "sampleLabel", "probe", "seed", "div", "date", "name", "mtime", "type")} for e in entries]
-    data = json.dumps({"token": token, "entries": pub, "samples": samples}, ensure_ascii=False)
+    data = json.dumps({"token": token, "entries": pub, "samples": samples, "focus": focus}, ensure_ascii=False)
     data = data.replace("</", "<\\/")
     warn_btn = (f'<button class="btn warn" id="warnBtn">注意 {len(warns)} 件</button>' if warns else "")
     tools = ('<div class="tools">'

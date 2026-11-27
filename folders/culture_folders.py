@@ -6,6 +6,7 @@
 ブラウザで画面を開き、次の 2 つをボタン 1 つで作る。
   ・今日撮影するMEA-Probe の DIV フォルダ（YYMMDD播種(Probe 番号)\\DIVn。n は播種日からの日数で自動計算）
   ・新しく播種したMEA-Probe のフォルダ（YYMMDD播種(Probe 番号)\\DIV0。同じ日に複数播種したときは、番号ごとに別のフォルダ）
+    播種日より後に追加したときは、撮影日の DIV フォルダ（DIVn）も作る
 新しく播種したMEA-Probe は 1 つずつ Probe 番号と電極の種類（545 / 515）を入れる。種類は app\\probes.json に記録し、
 撮影（撮る枚数）と合成（合成するかどうか）で使う。
 既にあるフォルダは作り直さず、ファイルの移動や削除は一切しない。
@@ -72,7 +73,8 @@ def create(root: Path, body: dict) -> list[dict]:
         if div < 0:
             out.append({"ok": False, "label": key, "msg": "撮影日が播種日より前です"})
             continue
-        out.append(make(root / key / f"DIV{div}", f"{key}\\DIV{div}"))
+        # today：今日撮る DIV フォルダ（culture-tools では、作ったあと「撮影」でこの MEA-Probe を選んだ状態にする）
+        out.append({**make(root / key / f"DIV{div}", f"{key}\\DIV{div}"), "key": key, "today": shoot == dt.date.today()})
     new = body.get("new") or {}
     if new.get("probes"):
         date = dt.date.fromisoformat(new["date"])
@@ -87,7 +89,7 @@ def create(root: Path, body: dict) -> list[dict]:
             done.add(n)
             kind = kind if kind in cs.PROBE_TYPES else cs.DEFAULT_TYPE
             key = cs.seed_name(date, n)
-            r = make(root / key / "DIV0", f"{key}\\DIV0　{kind}電極")
+            r = {**make(root / key / "DIV0", f"{key}\\DIV0　{kind}電極"), "key": key, "today": date == dt.date.today()}
             if r["ok"]:
                 prev = types.get(key)
                 if prev != kind:
@@ -98,6 +100,10 @@ def create(root: Path, body: dict) -> list[dict]:
                     except OSError as e:
                         r.update(ok=False, msg=f"電極の種類を記録できませんでした（{e}）")
             out.append(r)
+            # 播種日より後に追加したときは、撮影日の DIV フォルダも作る（culture-tools では、そのまま「撮影」で撮れるようにする）
+            div = (shoot - date).days
+            if r["ok"] and div > 0:
+                out.append({**make(root / key / f"DIV{div}", f"{key}\\DIV{div}"), "key": key, "today": shoot == dt.date.today()})
     return out
 
 
@@ -181,6 +187,7 @@ label.row input{transform:scale(1.25);accent-color:var(--accent)}
 #go{background:var(--accent);color:#111113;border:0;border-radius:8px;padding:10px 24px;font:inherit;font-weight:600;cursor:pointer}
 #go:disabled{background:#3f3f46;color:var(--quiet);cursor:default}
 #res{margin-top:24px}
+#res .go{color:var(--good);margin:10px 0 0}
 .r{display:flex;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
 .r .m{min-width:11em}
 .r.ok .m{color:var(--good)} .r.ng .m{color:var(--bad)} .r.ex .m{color:var(--quiet)}
@@ -258,7 +265,8 @@ function render() {
     ? '作成するフォルダ：<br>' + probes.map(p => {
         const k = `${yymmdd}播種(Probe ${p.n})`;
         const note = !have.has(k) ? '' : have.get(k) === p.type ? '（既にあります）' : `（既にあります。電極の種類を ${p.type} に変更します）`;
-        return `<code>${k}\\DIV0</code>　${p.type}電極${note}`;
+        const d = days(sd, shoot);       // 播種日より後に追加したときは、撮影日の DIV フォルダも作る
+        return `<code>${k}\\DIV0</code>${d > 0 ? `・<code>DIV${d}</code>` : ''}　${p.type}電極${note}`;
       }).join('<br>')
     : 'Probe 番号を入れると、作成するフォルダ名がここに表示されます。同じ日に複数播種したときは「MEA-Probe を追加」で欄を増やします';
   for (const id of ['shoot', 'seedDate']) $(id).innerHTML = `${dayLabel($(id).dataset.value)}<span class="caret">▾</span>`;
@@ -327,6 +335,13 @@ $('go').onclick = async () => {
     `<div class="r ${!r.ok ? 'ng' : r.made ? 'ok' : 'ex'}"><span class="m">${r.msg}</span><span class="p">${r.label}</span>`
     + (r.path ? `<button class="btn" data-copy="${i}">パスをコピー</button><button class="btn" data-open="${i}">開く</button>` : '')
     + '</div>').join('');
+  // culture-tools の画面では、今日撮る DIV フォルダを作り終えたら「撮影」へ進み、その MEA-Probe を選んだ状態にする
+  const shoot = [...new Set(res.results.filter(r => r.ok && r.today).map(r => r.key))];
+  if (D.app && shoot.length && res.results.every(r => r.ok)) {
+    if (res.pick) shoot.splice(0, shoot.length, ...res.pick);    // 既に今日撮る予定の MEA-Probe も含めた撮る順
+    $('res').insertAdjacentHTML('beforeend', '<p class="go">「撮影」を開きます…</p>');
+    setTimeout(() => { location.href = `/capture?t=${T}&pick=` + encodeURIComponent(shoot.join('\n')); }, 900);
+  }
   $('res').onclick = async ev => {
     const c = ev.target.dataset.copy, o = ev.target.dataset.open;
     if (c != null) { await navigator.clipboard.writeText(res.results[c].path); ev.target.textContent = 'コピーしました'; }
@@ -342,10 +357,11 @@ addRow();
 
 
 def render_page(seeds: list[dict], token: str, brand: str | None = None) -> str:
+    app = brand is not None                  # culture-tools の画面として配信している（作り終えたら「撮影」へ進む）
     brand = brand or LOGO + '<span class="name">culture-<b>folders</b></span>'
     today = dt.date.today().isoformat()
     types = [{"id": k, "need": v} for k, v in cs.PROBE_TYPES.items()]
-    data = json.dumps({"token": token, "today": today, "recent": RECENT_COUNT, "seeds": seeds, "types": types},
+    data = json.dumps({"token": token, "today": today, "recent": RECENT_COUNT, "seeds": seeds, "types": types, "app": app},
                       ensure_ascii=False)
     data = data.replace("</", "<\\/")
     return (f'<!doctype html><html lang="ja"><meta charset="utf-8"><title>フォルダ作成 | culture-tools</title>'

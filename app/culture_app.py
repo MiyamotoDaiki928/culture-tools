@@ -123,7 +123,7 @@ def run_stitch() -> None:
         # 撮り直したフォルダだけを合成し直したときにも、それらの元画像を結果の画面から削除できるよう前回の記録を引き継ぐ
         prev = {r.folder: r for r in last_results() if cs.deletable(r)}
         results = [prev[r.folder] if r.status == "skip" and r.folder in prev else r for r in results]
-        results.sort(key=lambda r: cs.ORDER.index(r.status))
+        cs.sort_results(results)          # 撮影した順に並べる
         if any(r.status in ("ok", "warn") for r in results):
             cs.save_manifest(results)
             (cs.REVIEW_DIR / "review.html").write_text(cs.render_page(results), encoding="utf-8")
@@ -180,6 +180,22 @@ AGAIN_JS = r"""
 document.getElementById('again').onclick = async () => {
   await fetch('/stitch/reset', {method: 'POST', headers: {'X-Token': token}});
   location.reload();
+};
+"""
+
+# 元画像を削除したら「見比べ」へ進む。ただし、まだ確かめていないフォルダ（チェックの入っていない「要確認」など）や、
+# 撮り直しの撮影が残っているときは、この画面にとどまる
+AFTER_DELETE_JS = r"""
+window.afterDelete = res => {
+  const left = [...document.querySelectorAll('input.pick')].filter(b => !b.disabled).length;
+  const go = document.getElementById('retake-go'), retake = go && go.style.display !== 'none';
+  if (left || retake || !res.results.some(r => !r.errors.length)) {
+    if (left || retake) document.getElementById('msg').textContent =
+      '完了しました。' + (retake ? '撮り直しの撮影が残っています。' : `まだ削除していないフォルダが ${left} 個あります。`);
+    return;
+  }
+  document.getElementById('msg').textContent = '完了しました。見比べを開きます…';
+  setTimeout(() => { location.href = `/viewer?t=${token}` + (res.focus ? '&focus=' + encodeURIComponent(res.focus) : ''); }, 900);
 };
 """
 
@@ -256,7 +272,7 @@ def stitch_page(token: str) -> str:
               f'撮り直しの撮影を始める（{names}）</button>')
         page = cs.render_page(Job.results, token, brand=brand("stitch", token),
                               extra_bar=go + '<button class="sub" id="again">合成待ちを確認し直す</button>',
-                              extra_js=AGAIN_JS + RETAKE_JS, folder_label=lambda f: rel(Path(f)), retake=True)
+                              extra_js=AGAIN_JS + RETAKE_JS + AFTER_DELETE_JS, folder_label=lambda f: rel(Path(f)), retake=True)
         return unify(page, "合成結果の確認")
     ready, odd = pending(fresh=not Job.running)
     rows = "".join(f'<li>{rel(i.path)}　{i.kind}電極{"（1 枚・合成なし）" if i.need == 1 else ""}</li>' for i in ready)
@@ -382,7 +398,8 @@ def serve() -> None:
                                                       "<p>見比べられる合成画像が見つかりませんでした。</p>"
                                                       + cv.render_missing(cv.diagnose(ROOT, entries))))
                     return self._html(unify(cv.render_page(entries, cv.group(entries), warns, token,
-                                                           brand("viewer", token)), "見比べ"))
+                                                           brand("viewer", token),
+                                                           focus=parse_qs(u.query).get("focus", [None])[0]), "見比べ"))
                 if len(parts) == 2 and parts[1].isdigit():
                     i = int(parts[1])
                     if parts[0] == "scale" and i < len(viewer["entries"]):   # 見比べのスケールバーの長さ
@@ -425,7 +442,13 @@ def serve() -> None:
             if path == "/create":                             # フォルダ作成
                 results = cf.create(ROOT, body)
                 pending(fresh=True)
-                return self._json({"results": results, "seeds": cf.scan(ROOT)})
+                seeds = cf.scan(ROOT)
+                made = [r["key"] for r in results if r.get("ok") and r.get("today")]
+                # 「撮影」へ進むときに選んだ状態にする撮る順。撮影モード中なら、撮る順番の最後に加える
+                if cc.Session.active:
+                    by_key = {t["key"]: t for t in cc.today_targets(ROOT, seeds)}
+                    cc.Session.extend([by_key[k] for k in dict.fromkeys(made) if k in by_key])
+                return self._json({"results": results, "seeds": seeds, "pick": cc.plan(ROOT, seeds, made)})
             if path == "/open":
                 p = Path(body.get("path", ""))
                 if p.is_dir() and ROOT.resolve() in p.resolve().parents:
@@ -452,6 +475,14 @@ def serve() -> None:
                 return self._json({})
             if path == "/capture/undo":
                 return self._json({"error": cc.Session.undo()})
+            if path == "/capture/retake":                   # 撮影モード中に、撮り終えた MEA-Probe を撮り直す
+                err = cc.Session.retake(body.get("i"))
+                pending(fresh=True)
+                return self._json({"error": err})
+            if path == "/capture/retake_folder":            # 撮影モードの前に、既に撮った MEA-Probe を撮り直す
+                err = cc.retake_folder(ROOT, cf.scan(ROOT), str(body.get("key", "")))
+                pending(fresh=True)
+                return self._json({"error": err})
             if path == "/capture/end":
                 cc.Session.stop("撮影モードを途中で中断しました")
                 pending(fresh=True)
@@ -500,7 +531,9 @@ def serve() -> None:
                             res[i].status = "deleted"
                         out.append({"id": i, "moved": moved, "errors": errors})
                     cs.save_manifest(res)
-                return self._json({"results": out})
+                # 削除のあとに開く見比べで、最初に表示する MEA-Probe（削除したうち、結果の画面でいちばん上のもの）
+                focus = next((cv.sample_of(Path(res[o["id"]].folder)) for o in out if not o["errors"]), None)
+                return self._json({"results": out, "focus": focus})
             self._send(404, b"not found", "text/plain")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
